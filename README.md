@@ -1,4 +1,15 @@
+> **This is a fork of [cache-tax](https://github.com/karanb192/cache-tax) by Karan Bansal (MIT).** It adds one feature: `/keepwarm pin` keeps chosen sessions warm with a rolling window, without turning `always` on for every session. Install this fork *instead of* cache-tax, not beside it: both register `/keepwarm`.
+>
+>     /keepwarm pin           keep this session warm until six hours after its last turn, every turn
+>     /keepwarm pin 24h       the same, with a 24-hour window (1h to 168h)
+>     /keepwarm unpin         stop rolling and turn keepwarm off in this session only
+>
+> The pin is stored under the session's id, survives a restart of Claude Code, and follows the conversation through `/clear` and a resume. `/keepwarm off` also unpins. If `always` is also on, the longer window wins. Pings still need Claude Code running and the computer awake: a sleeping laptop sends no pings.
+>
+> Install from a local checkout: `/plugin marketplace add <path to this folder>`, then `/plugin install cache-tax-pin@keepwarm-pin`, and disable `cache-tax@claude-code-mods`.
+
 <picture>
+
   <source media="(prefers-color-scheme: dark)" srcset="site/assets/cache-tax-dark.svg">
   <img src="site/assets/cache-tax-light.svg" alt="Cache Tax" width="64" height="64">
 </picture>
@@ -129,6 +140,8 @@ New to caching? [Anthropic explains how Claude Code uses it](https://code.claude
     /keepwarm 90m           keep warm for a window of your own, 1m to 168h (also 2h30m, 6h)
     /keepwarm always        keep every session warm until six hours after its last turn, remembered across sessions
     /keepwarm always 24h    the same, until 24 hours after the last turn (1h to 168h)
+    /keepwarm pin [24h]     like always, for this session only (fork feature)
+    /keepwarm unpin         stop the pin in this session (fork feature)
     /keepwarm 6h every 2m   pinging every two minutes; a testing knob, 1m to 59m, forgotten after this window (with always on, at your next turn)
     /keepwarm status        the warming window, next ping and last receipt
     /keepwarm off           stop, forget the window, and turn always off

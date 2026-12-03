@@ -1,13 +1,13 @@
 {
-  "name": "cache-tax",
-  "version": "2.4.2",
-  "description": "A Claude Code mod that keeps the one-hour prompt cache warm during breaks and asks before a cold send, showing its estimated rewrite cost. Warming uses model requests and costs tokens. Requires Claude Code 2.1.287+.",
+  "name": "cache-tax-pin",
+  "version": "2.4.2-pin.1",
+  "description": "Fork of cache-tax that adds /keepwarm pin: a rolling keepwarm window for the sessions you choose, instead of every session. A Claude Code mod that keeps the one-hour prompt cache warm during breaks and asks before a cold send, showing its estimated rewrite cost. Warming uses model requests and costs tokens. Requires Claude Code 2.1.287+.",
   "author": {
     "name": "Karan Bansal",
     "url": "https://karanbansal.in/"
   },
   "homepage": "https://cachetax.aidojo.si/",
-  "repository": "https://github.com/karanb192/cache-tax",
+  "repository": "https://github.com/mabera96/keepwarm-pin",
   "license": "MIT",
   "keywords": [
     "claude-code",
@@ -24,7 +24,10 @@
       "title": "Headless prompts",
       "description": "guard (default): keep the cold-send guard for CLI and SDK prompts. send: allow non-interactive SDK prompts without asking, unless guard refuse is explicit. Remote human prompts keep the guard.",
       "default": "guard",
-      "options": ["guard", "send"]
+      "options": [
+        "guard",
+        "send"
+      ]
     },
     "autoWarm": {
       "type": "string",

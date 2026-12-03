@@ -1,0 +1,13 @@
+{
+  "name": "keepwarm-pin",
+  "description": "cache-tax with /keepwarm pin: keep chosen sessions warm, not all of them.",
+  "owner": {
+    "name": "mabera96"
+  },
+  "plugins": [
+    {
+      "name": "cache-tax-pin",
+      "source": "./"
+    }
+  ]
+}

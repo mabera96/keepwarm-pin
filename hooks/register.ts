@@ -24,6 +24,8 @@ const KEY_WARM = 'warm'
 // stamps at turn.complete: the same moment, matched within this. Request times differ by the response's own length.
 const ACK_SLACK_MS = 60 * 1000
 const KEY_ALWAYS = 'always'
+// A pinned session rolls its own window forward like always, but only under its own id.
+const KEY_PIN = 'pin'
 const KEEP_LABEL = "Don't send"
 const MOVED_TEXT = 'cache-tax: the conversation changed while the question was open, so this was not sent. Send it again.'
 const SEND_LABEL = 'Send anyway'
@@ -98,6 +100,8 @@ export type State = {
   alwaysMs: number
   /** Bumped by each /keepwarm always: a store read of the setting from before it is stale. */
   alwaysGen: number
+  /** This session's own rolling window from /keepwarm pin; 0 when unpinned. */
+  pinMs: number
   commandGen: number
   windowGen: number
   storeWrites: Map<string, Promise<void>>
@@ -452,6 +456,20 @@ function everyKey(s: State): string {
   return `${KEY_EVERY}:${s.sid}`
 }
 
+function pinKey(s: State): string {
+  return `${KEY_PIN}:${s.sid}`
+}
+
+/** The rolling window a turn renews: the longer of always (shared) and this session's pin. 0 when neither is on. */
+function rollMs(s: State): number {
+  return Math.max(s.always ? s.alwaysMs : 0, s.pinMs)
+}
+
+/** How the status names what renews the window. */
+function rollTag(s: State): string {
+  return s.pinMs ? ' (pinned)' : s.always ? ' (always)' : ''
+}
+
 function ackedKey(s: State): string {
   return `${KEY_ACKED}:${s.sid}`
 }
@@ -505,6 +523,7 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   // Set before any await, so a window being opened at the same moment sees the off and does not write itself back.
   if (forgetAlways) {
     s.always = false
+    s.pinMs = 0
     s.offs++
   }
   s.deadline = 0
@@ -517,6 +536,7 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   disarm(s)
   const deletes = s.sid ? [persist($, s, deadlineKey(s)), persist($, s, everyKey(s)), forgetWarmPing($, s, s.sid)] : []
   if (forgetAlways) deletes.push(persist($, s, KEY_ALWAYS))
+  if (forgetAlways && s.sid) deletes.push(persist($, s, pinKey(s)))
   await Promise.all(deletes)
   updateStatus($, s, await $.clock.now())
 }
@@ -525,7 +545,7 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
 async function endConversation($: EngineInterface, s: State, reason: 'clear' | 'resume') {
   // Claimed before any await: a second end or a classic start for the same conversation finds it already gone, and an
   // end cut short by its budget leaves no timer and no old id behind, only the keys below.
-  const keys = [deadlineKey(s), everyKey(s), ackedKey(s)]
+  const keys = [deadlineKey(s), everyKey(s), ackedKey(s), pinKey(s)]
   const ending = s.sid
   s.commandGen++
   s.windowGen++
@@ -570,7 +590,9 @@ async function reseat($: EngineInterface, s: State) {
   // seated under the old id, and a window opened meanwhile waits in memory for the id it belongs to.
   if (id === s.endingSid) return
   const now = await seat($, s, id)
-  if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
+  // A pin carried through /clear or a resume is written under the new id.
+  if (s.pinMs) await persist($, s, pinKey(s), s.pinMs === DEFAULT_WINDOW_MS ? true : s.pinMs)
+  if (rollMs(s)) await startWindow($, s, rollMs(s), PING_AFTER_MS)
   // A window carried over, or armed while the conversation was ending, is written under this id.
   else if (s.deadline) await startWindow($, s, s.deadline - now, s.every)
   else updateStatus($, s, now)
@@ -726,7 +748,7 @@ function afterRetries(n: number): string {
 /** The reply to an arming command; on a cold cache it says when the first ping can come. */
 /** How long keepwarm holds the cache after a paid cold write: the rolling window when always is on. */
 function holdMs(s: State, now: number): number {
-  if (s.always) return s.alwaysMs
+  if (rollMs(s)) return rollMs(s)
   // With Auto keepwarm off, only a window armed by hand holds the cache, until its own deadline.
   return autoWarm ? AUTO_WARM_MS : Math.max(0, s.deadline - now)
 }
@@ -748,7 +770,7 @@ export const pingFloorFrom = (options: Record<string, unknown> | undefined): num
 
 /** Whether a paid cold write leaves keepwarm holding the cache: always on, the Auto keepwarm option, or a window armed by hand. */
 function holds(s: State, now: number): boolean {
-  return autoWarm || s.always || s.deadline > now
+  return autoWarm || rollMs(s) > 0 || s.deadline > now
 }
 
 /** What the guard says about keepwarm after a paid cold write; `then` is the wording of the refusal. */
@@ -760,7 +782,7 @@ function holdNote(s: State, now: number, then: boolean): string {
 
 function noRewriteText(s: State, now: number): string {
   const outcome = s.deadline > now && !s.stopped
-    ? s.always ? `Always keeps keepwarm armed for up to ${fmtDuration(s.deadline - now)}.`
+    ? rollMs(s) ? `${s.pinMs ? 'The pin' : 'Always'} keeps keepwarm armed for up to ${fmtDuration(s.deadline - now)}.`
       : `The existing keepwarm window remains armed for up to ${fmtDuration(s.deadline - now)}; it was not extended for a cold write.`
     : s.stopped ? `Keepwarm remains stopped: ${s.stopped}. No automatic warming window was opened.`
       : !autoWarm ? 'Auto keepwarm is off; keepwarm stays off.'
@@ -808,8 +830,8 @@ function card(s: State, now: number): string {
     (s.restoredPingAt === s.lastRequestAt ? ' (estimated from the last warm ping before restart)' : ''))
   lines.push(`context     ${s.ctx.toLocaleString('en-US')} tokens`)
   lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
-  const always = s.always ? ' (always)' : ''
-  const idle = s.always ? `off until the next turn, which arms ${fmtDuration(s.alwaysMs)} (always)` : 'off (/keepwarm to arm it for 6h00m)'
+  const always = rollTag(s)
+  const idle = rollMs(s) ? `off until the next turn, which arms ${fmtDuration(rollMs(s))}${always}` : 'off (/keepwarm to arm it for 6h00m)'
   lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
   const pings = breakEvenPings(s)
   if (pings != null) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
@@ -833,7 +855,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, pinMs: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -915,18 +937,20 @@ export const register: Register = (on, options) => {
     explicitRefuse = savedGuard === 'refuse'
     guardLoaded = true
     const stored = alwaysWindow(await $.store.get(KEY_ALWAYS))
+    const pinned = alwaysWindow(await $.store.get(`${KEY_PIN}:${sid}`))
     if (s.commandGen === commandGen && s.windowGen === windowGen && s.sid === sid) {
       s.deadline = validDeadline(saved, now) ? saved : 0
       s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS && savedEvery < TTL_MS ? savedEvery : PING_AFTER_MS
       s.always = stored > 0
       if (stored) s.alwaysMs = stored
-      if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
+      s.pinMs = pinned
+      if (rollMs(s)) await startWindow($, s, rollMs(s), PING_AFTER_MS)
       else if (s.deadline) await arm($, s)
     }
     await $.command.register({
       name: 'keepwarm',
-      description: 'Keep the prompt cache warm: bare for 6h, a window such as 90m, always (or always 24h), off, or status (cache-tax)',
-      argumentHint: '[6h | always [24h] | off | status]',
+      description: 'Keep the prompt cache warm: bare for 6h, a window such as 90m, always (or always 24h), pin (this session only, or pin 24h), unpin, off, or status (cache-tax)',
+      argumentHint: '[6h | always [24h] | pin [24h] | unpin | off | status]',
       immediate: true,
     })
     await $.command.register({
@@ -999,15 +1023,17 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'keepwarm' }, async ($, e) => {
     const words = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
     const mode = words[0]
-    const window = (mode === 'always'
+    const window = (mode === 'always' || mode === 'pin'
       ? words.length === 1 ? DEFAULT_WINDOW_MS : words.length === 2 ? parseDuration(words[1]!) : null
       : !words.length ? DEFAULT_WINDOW_MS : parseDuration(mode!)) ?? 0
     let every = PING_AFTER_MS
     const usage = 'keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, or status; keepwarm is unchanged'
-    if (mode === 'off' || mode === 'status') {
+    if (mode === 'off' || mode === 'status' || mode === 'unpin') {
       if (words.length !== 1) return { text: `${mode} takes no other words; keepwarm is unchanged` }
     } else if (mode === 'always') {
       if (window < TTL_MS || window > MAX_WINDOW_MS) return { text: 'always takes one window from 1h to 168h, such as always 24h' }
+    } else if (mode === 'pin') {
+      if (window < TTL_MS || window > MAX_WINDOW_MS) return { text: 'pin takes one window from 1h to 168h, such as pin 24h' }
     } else {
       if (window < MIN_PING_MS || window > MAX_WINDOW_MS ||
         (words.length > 1 && (words.length !== 3 || words[1] !== 'every'))) return { text: usage }
@@ -1025,6 +1051,27 @@ export const register: Register = (on, options) => {
       const wasAlways = s.always
       await stop($, s, null, true)
       return { text: wasAlways ? 'keepwarm is off, and always is off for every session from its next turn' : 'keepwarm is off' }
+    }
+    if (words[0] === 'unpin') {
+      const wasPinned = s.pinMs > 0
+      s.pinMs = 0
+      // Before any await: a turn finishing meanwhile must not renew the pin it read.
+      s.offs++
+      await Promise.all([s.sid ? persist($, s, pinKey(s)) : undefined, stop($, s, null)])
+      return { text: !wasPinned ? 'this session was not pinned; keepwarm is off in this session'
+        : s.always ? 'keepwarm unpinned and off in this session; always is still on, so its next turn arms it again'
+        : 'keepwarm unpinned and off in this session' }
+    }
+    if (words[0] === 'pin') {
+      s.pinMs = window
+      // Before any await: a turn finishing meanwhile renews with this window, not the one it read.
+      s.alwaysGen++
+      await Promise.all([
+        s.sid ? persist($, s, pinKey(s), window === DEFAULT_WINDOW_MS ? true : window) : undefined,
+        startWindow($, s, rollMs(s), PING_AFTER_MS),
+      ])
+      const cold = isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` : ''
+      return { text: `keepwarm pinned: this session is armed for up to ${fmtDuration(window)} after its last turn, other sessions are unchanged; /keepwarm unpin stops it${cold}` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '') }
     }
     if (words[0] === 'always') {
       const windowMs = window
@@ -1046,10 +1093,11 @@ export const register: Register = (on, options) => {
     }
     if (words[0] !== 'status') {
       await startWindow($, s, window, every)
-      const rolls = s.always && (window < s.alwaysMs || every !== PING_AFTER_MS)
-      return { text: armedText(s, now, window) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') }
+      const rolls = rollMs(s) > 0 && (window < rollMs(s) || every !== PING_AFTER_MS)
+      return { text: armedText(s, now, window) + (rolls ? `. ${s.pinMs ? 'This session is pinned' : 'Always is on'}, so your next turn makes it at least ${fmtDuration(rollMs(s))} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') }
     }
-    return { text: statusText(s, now) ?? 'keepwarm is off' }
+    const shown = statusText(s, now)
+    return { text: shown ? shown + rollTag(s) : s.pinMs ? `keepwarm is off until the next turn, which arms ${fmtDuration(rollMs(s))} (pinned)` : 'keepwarm is off' }
   })
 
   on('command.run', { command: 'cache-tax' }, async ($, e) => {
@@ -1266,7 +1314,7 @@ export const register: Register = (on, options) => {
         s.always = shared > 0
         if (shared) s.alwaysMs = shared
       }
-      if (s.always) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS, offs, gen)
+      if (rollMs(s)) await startWindow($, s, Math.max(rollMs(s), s.deadline - now), PING_AFTER_MS, offs, gen)
       if (s.sid !== sid) return r
     }
     const u = e.usage
@@ -1293,7 +1341,7 @@ export const register: Register = (on, options) => {
         const usd = writes ? writes.priced ? writes.usd : null : price ? write * price[1] / 1e6 : null
         s.misses.push({ at: now, tokens: write, usd })
         // With always on, its own window governs renewal, shorter than three hours or not; the guard promised that one.
-        const extend = autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs
+        const extend = autoWarm && !rollMs(s) && s.deadline < now + AUTO_WARM_MS && s.offs === offs
         if (extend) await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)
         if (s.sid !== sid) return r
         $.ui.log(`cold write of ${fmtTok(write)} tokens paid (${fmtUsd(usd)}).` +
